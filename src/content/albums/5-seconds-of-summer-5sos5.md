@@ -2,6 +2,7 @@
 title: 5SOS5
 artist: 5 Seconds of Summer
 status: collection
+acquiredAt: 2022-12-24
 acquiredUnknown: true
 year: 2022
 label: BMG
