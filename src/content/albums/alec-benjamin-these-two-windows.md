@@ -2,6 +2,7 @@
 title: These Two Windows
 artist: Alec Benjamin
 status: collection
+acquiredAt: 2022-12-24
 acquiredUnknown: true
 year: 2020
 label: Atlantic
