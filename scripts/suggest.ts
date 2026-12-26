@@ -10,6 +10,7 @@
 
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { parseDocument } from 'yaml';
+import { getPatiently } from '../src/lib/retry.ts';
 
 const albumsDir = 'src/content/albums';
 const cacheFile = '.cache/suggestions.json';
@@ -17,20 +18,17 @@ const outFile = 'src/generated/suggestions.json';
 const userAgent = 'Disckee/1.0 ( https://github.com/theartcher/Disckee )';
 const week = 7 * 24 * 60 * 60 * 1000;
 
-// MusicBrainz allows one request per second.
-let lastRequest = 0;
+// The workflow stops this script after 5 minutes, and then nothing is saved. So
+// when MusicBrainz is busy, only keep trying for the first 2; after that every
+// lookup gets one try.
+const patientUntil = Date.now() + 2 * 60 * 1000;
+
 async function getJson<T>(url: string): Promise<T> {
+  const headers = { 'User-Agent': userAgent };
   if (url.startsWith('https://musicbrainz.org')) {
-    const wait = lastRequest + 1100 - Date.now();
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    lastRequest = Date.now();
+    return getPatiently<T>(url, { headers, patience: Math.max(0, Math.min(20_000, patientUntil - Date.now())) });
   }
-  let response = await fetch(url, { headers: { 'User-Agent': userAgent, Accept: 'application/json' } });
-  // MusicBrainz answers 503 when it's busy or we're a bit fast: wait and try once more.
-  if (response.status === 503) {
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-    response = await fetch(url, { headers: { 'User-Agent': userAgent, Accept: 'application/json' } });
-  }
+  const response = await fetch(url, { headers: { ...headers, Accept: 'application/json' } });
   if (!response.ok) throw new Error(`${new URL(url).host} answered ${response.status}`);
   return (await response.json()) as T;
 }
@@ -108,11 +106,18 @@ async function main() {
   async function studioAlbums(artistId: string) {
     const cached = cache.officialAlbums[artistId];
     if (cached && Date.now() - cached.at < week) return cached.groups;
-    const data = await getJson<{ 'release-groups': ReleaseGroup[] }>(
-      // website-default: like the artist's page on MusicBrainz, leave out albums that only
-      // exist as bootlegs, promos or pseudo-releases.
-      `https://musicbrainz.org/ws/2/release-group?artist=${artistId}&type=album&release-group-status=website-default&limit=100&fmt=json`,
-    );
+    let data: { 'release-groups': ReleaseGroup[] };
+    try {
+      data = await getJson(
+        // website-default: like the artist's page on MusicBrainz, leave out albums that only
+        // exist as bootlegs, promos or pseudo-releases.
+        `https://musicbrainz.org/ws/2/release-group?artist=${artistId}&type=album&release-group-status=website-default&limit=100&fmt=json`,
+      );
+    } catch (error) {
+      // Last week's albums are better than none. The next deploy tries again.
+      if (cached) return cached.groups;
+      throw error;
+    }
     // Studio albums only: no live albums, compilations, soundtracks or remixes.
     const groups = data['release-groups']
       .filter((group) => group['primary-type'] === 'Album' && !group['secondary-types']?.length && group['first-release-date'])

@@ -3,6 +3,7 @@
 // so the page calls them directly: no key, no server of ours.
 
 import { isCdFormat, releaseInclude, type Release } from './release';
+import { getPatiently, HttpError } from './retry';
 
 const api = 'https://musicbrainz.org/ws/2';
 
@@ -33,23 +34,16 @@ interface SearchRelease {
   media?: { format?: string | null; 'track-count'?: number }[];
 }
 
-// MusicBrainz asks every client for at most one request per second.
-let lastRequest = 0;
-
-class HttpError extends Error {
-  constructor(readonly status: number) {
-    super(`MusicBrainz answered ${status}`);
-  }
+/** How a lookup is run: it can be cancelled, and says when it has to try again. */
+export interface LookupOptions {
+  signal?: AbortSignal;
+  onRetry?: () => void;
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const wait = lastRequest + 1100 - Date.now();
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  lastRequest = Date.now();
-  const response = await fetch(`${api}${path}`, { headers: { Accept: 'application/json' }, signal });
-  if (!response.ok) throw new HttpError(response.status);
-  return (await response.json()) as T;
-}
+// Long enough to get through nearly always, short enough to wait for with a CD in hand.
+const patience = 45_000;
+
+const get = <T>(path: string, options?: LookupOptions) => getPatiently<T>(`${api}${path}`, { ...options, patience });
 
 const artistCredit = (credits: SearchRelease['artist-credit']) =>
   (credits ?? []).map((credit) => credit.name + (credit.joinphrase ?? '')).join('');
@@ -73,10 +67,10 @@ function toCandidate(release: SearchRelease): Candidate {
   };
 }
 
-async function search(query: string, signal?: AbortSignal) {
+async function search(query: string, options?: LookupOptions) {
   const { releases } = await get<{ releases: SearchRelease[] }>(
     `/release/?query=${encodeURIComponent(query)}&limit=100&fmt=json`,
-    signal,
+    options,
   );
   // CDs only: the same barcode is often shared by the digital and vinyl releases.
   return releases.filter((release) => release.media?.some((medium) => isCdFormat(medium.format))).map(toCandidate);
@@ -86,9 +80,9 @@ async function search(query: string, signal?: AbortSignal) {
  * Releases with this barcode. A UPC printed as 12 digits is often read as a
  * 13-digit EAN with a leading 0 (and the other way round), so both are tried.
  */
-export function searchBarcode(barcode: string, signal?: AbortSignal) {
+export function searchBarcode(barcode: string, options?: LookupOptions) {
   const variants = new Set([barcode, barcode.replace(/^0/, ''), barcode.length === 12 ? `0${barcode}` : barcode]);
-  return search([...variants].map((code) => `barcode:${code}`).join(' OR '), signal);
+  return search([...variants].map((code) => `barcode:${code}`).join(' OR '), options);
 }
 
 /** Lowercase words with Lucene's special characters removed. */
@@ -110,7 +104,7 @@ const fuzzy = (word: string) => (word.length > 3 ? `${word}~1` : word);
  * tries again forgiving one typo per word and not caring which box a word
  * was typed in, so "Homewrk" or everything typed in one box still works.
  */
-export async function searchText(artist: string, title: string, signal?: AbortSignal) {
+export async function searchText(artist: string, title: string, options?: LookupOptions) {
   const titleWords = words(title);
   const artistWords = words(artist);
   const all = [...titleWords, ...artistWords];
@@ -120,10 +114,10 @@ export async function searchText(artist: string, title: string, signal?: AbortSi
     titleWords.length && `release:(${titleWords.join(' AND ')})`,
     artistWords.length && `artist:(${artistWords.join(' AND ')})`,
   ].filter(Boolean);
-  const found = await search(exact.join(' AND '), signal);
+  const found = await search(exact.join(' AND '), options);
   if (found.length) return found;
 
-  return search(all.map((word) => `(release:${fuzzy(word)} OR artist:${fuzzy(word)})`).join(' AND '), signal);
+  return search(all.map((word) => `(release:${fuzzy(word)} OR artist:${fuzzy(word)})`).join(' AND '), options);
 }
 
 /** The release id in a pasted MusicBrainz release link (or a bare id). Not a release group's. */
@@ -136,9 +130,9 @@ export function releaseIdFrom(text: string) {
  * One release by id, for when it's on MusicBrainz but the searches miss it.
  * Any format: whoever pasted the link picked it on purpose. Empty if there's no such release.
  */
-export async function findRelease(id: string, signal?: AbortSignal) {
+export async function findRelease(id: string, options?: LookupOptions) {
   try {
-    return [toCandidate(await get<SearchRelease>(`/release/${id}?inc=artist-credits+labels+media&fmt=json`, signal))];
+    return [toCandidate(await get<SearchRelease>(`/release/${id}?inc=artist-credits+labels+media&fmt=json`, options))];
   } catch (error) {
     if (error instanceof HttpError && error.status === 404) return [];
     throw error;
@@ -146,8 +140,8 @@ export async function findRelease(id: string, signal?: AbortSignal) {
 }
 
 /** Everything about one release that /add prefills: year, genres, label, tracklist, cover. */
-export const lookUpRelease = (id: string, signal?: AbortSignal) =>
-  get<Release>(`/release/${id}?inc=${releaseInclude}&fmt=json`, signal);
+export const lookUpRelease = (id: string, options?: LookupOptions) =>
+  get<Release>(`/release/${id}?inc=${releaseInclude}&fmt=json`, options);
 
 export const coverThumbnail = (id: string) => `https://coverartarchive.org/release/${id}/front-250`;
 

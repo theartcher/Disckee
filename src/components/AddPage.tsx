@@ -14,6 +14,7 @@ import {
   searchBarcode,
   searchText,
   type Candidate,
+  type LookupOptions,
 } from '../lib/musicbrainz';
 import {
   frontCover500,
@@ -55,15 +56,19 @@ interface Search {
 
 type Lookup =
   | { state: 'idle' }
-  | ({ state: 'loading' } & Search)
+  | ({ state: 'loading'; retrying?: boolean } & Search)
   | ({ state: 'done'; candidates: Candidate[] } & Search)
-  | ({ state: 'failed' } & Search);
+  | ({ state: 'failed'; offline: boolean } & Search);
 
 /** The picked release's full details, fetched once it's selected. */
 interface Details {
   id: string;
+  /** Which "Try again" this belongs to. */
+  attempt: number;
   release?: Release;
   failed?: boolean;
+  /** MusicBrainz is busy: still trying, but the CD can be added without waiting. */
+  retrying?: boolean;
 }
 
 const isBarcode = (text: string) => /^\d{8,14}$/.test(text);
@@ -111,48 +116,55 @@ function Adder({ baseUrl }: Props) {
   const [known, setKnown] = useState<Known[]>([]);
   const [lastHandoff] = useState(() => recentHandoffs().at(-1));
   const [details, setDetails] = useState<Details>();
+  // Goes up to fetch the details again after they failed.
+  const [detailsTry, setDetailsTry] = useState(0);
   const abort = useRef<AbortController>(undefined);
   const results = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!selected) return;
     const controller = new AbortController();
-    lookUpRelease(selected, controller.signal).then(
-      (release) => setDetails({ id: selected, release }),
+    const request = { id: selected, attempt: detailsTry };
+    const onRetry = () => setDetails({ ...request, retrying: true });
+    lookUpRelease(selected, { signal: controller.signal, onRetry }).then(
+      (release) => setDetails({ ...request, release }),
       () => {
         // Without the details, the basics from the search result are still prefilled.
-        if (!controller.signal.aborted) setDetails({ id: selected, failed: true });
+        if (!controller.signal.aborted) setDetails({ ...request, failed: true });
       },
     );
     return () => controller.abort();
-  }, [selected]);
+  }, [selected, detailsTry]);
 
   useEffect(() => {
     void publishedAlbums(baseUrl).then((albums) => setKnown([...albums, ...recentHandoffs()]));
   }, [baseUrl]);
 
-  const run = async (search: Search, find: (signal: AbortSignal) => Promise<Candidate[]>) => {
+  const run = async (search: Search, find: (options: LookupOptions) => Promise<Candidate[]>) => {
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
     setLookup({ state: 'loading', ...search });
     setSelected(undefined);
     try {
-      const candidates = await find(controller.signal);
+      const candidates = await find({
+        signal: controller.signal,
+        onRetry: () => setLookup({ state: 'loading', retrying: true, ...search }),
+      });
       if (controller.signal.aborted) return;
       setLookup({ state: 'done', ...search, candidates });
       if (candidates.length === 1) setSelected(candidates[0].id);
     } catch {
-      if (!controller.signal.aborted) setLookup({ state: 'failed', ...search });
+      if (!controller.signal.aborted) setLookup({ state: 'failed', offline: !navigator.onLine, ...search });
     }
   };
 
-  const lookUpBarcode = (barcode: string) => run({ barcode }, (signal) => searchBarcode(barcode, signal));
+  const lookUpBarcode = (barcode: string) => run({ barcode }, (options) => searchBarcode(barcode, options));
   // Keeps the scanned barcode (if any) so it still ends up on the album.
   const lookUpText = (barcode: string | undefined) => (query: Query) =>
-    run({ barcode, query }, (signal) => searchText(query.artist, query.title, signal));
+    run({ barcode, query }, (options) => searchText(query.artist, query.title, options));
   const lookUpId = (barcode: string | undefined) => (releaseId: string) =>
-    run({ barcode, releaseId }, (signal) => findRelease(releaseId, signal));
+    run({ barcode, releaseId }, (options) => findRelease(releaseId, options));
   // Picking from far down a long list folds it, so bring the picked release into view.
   const pick = (id: string) => {
     setSelected(id);
@@ -185,7 +197,7 @@ function Adder({ baseUrl }: Props) {
   const releaseId = lookup.state === 'idle' ? undefined : lookup.releaseId;
   const candidates = lookup.state === 'done' ? lookup.candidates : [];
   const choice = candidates.find((candidate) => candidate.id === selected);
-  const current = details?.id === selected ? details : undefined;
+  const current = details?.id === selected && details?.attempt === detailsTry ? details : undefined;
   const release = current?.release;
   const hasCover = !!release?.['cover-art-archive']?.front;
   const draft: Draft | undefined = choice && {
@@ -306,8 +318,14 @@ function Adder({ baseUrl }: Props) {
 
       {lookup.state === 'loading' && (
         <Flex justify="center" style={{ padding: 32 }}>
-          <Spin size="large" description={query || releaseId || !barcode ? 'Searching MusicBrainz…' : `Looking up ${barcode}…`}>
-            <div style={{ width: 200, height: 40 }} />
+          <Spin size="large" description={
+              lookup.retrying
+                ? 'MusicBrainz is busy, trying again…'
+                : query || releaseId || !barcode
+                  ? 'Searching MusicBrainz…'
+                  : `Looking up ${barcode}…`
+            }>
+            <div style={{ width: 280, height: 40 }} />
           </Spin>
         </Flex>
       )}
@@ -316,8 +334,10 @@ function Adder({ baseUrl }: Props) {
         <Alert
           type="error"
           showIcon
-          title="MusicBrainz didn't answer"
-          description="Check your connection and try again."
+          title={lookup.offline ? "You're offline" : 'MusicBrainz is too busy right now'}
+          description={
+            lookup.offline ? 'Check your connection and try again.' : 'It kept refusing the search. Try again in a minute, or go back a step to fill it in by hand.'
+          }
           action={
             <Button
               onClick={() => {
@@ -360,7 +380,10 @@ function Adder({ baseUrl }: Props) {
             <PickedRelease
               candidate={choice}
               release={release}
-              loading={!current}
+              loading={!current || !!current.retrying}
+              retrying={!!current?.retrying}
+              failed={!!current?.failed}
+              onRetry={() => setDetailsTry((count) => count + 1)}
               hasCover={hasCover}
               others={candidates.length - 1}
               onChange={() => setSelected(undefined)}
@@ -433,6 +456,9 @@ function PickedRelease({
   candidate,
   release,
   loading,
+  retrying,
+  failed,
+  onRetry,
   hasCover,
   others,
   onChange,
@@ -440,6 +466,9 @@ function PickedRelease({
   candidate: Candidate;
   release?: Release;
   loading: boolean;
+  retrying: boolean;
+  failed: boolean;
+  onRetry: () => void;
   hasCover: boolean;
   others: number;
   onChange: () => void;
@@ -490,8 +519,13 @@ function PickedRelease({
         </Flex>
       </Flex>
       {loading ? (
-        <Flex justify="center" style={{ paddingTop: 12 }}>
+        <Flex justify="center" align="center" gap={8} style={{ paddingTop: 12 }}>
           <Spin size="small" />
+          {retrying && (
+            <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+              MusicBrainz is busy, trying again…
+            </Typography.Text>
+          )}
         </Flex>
       ) : (
         tracks.length > 0 && (
@@ -513,7 +547,17 @@ function PickedRelease({
           </Button>
         )}
       </Flex>
-      {!loading && !hasCover && (
+      {failed && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginTop: 8 }}
+          title="Couldn't load all the details"
+          description="You can add it anyway: the year, label, genres, tracks and cover are filled in when you publish."
+          action={<Button onClick={onRetry}>Try again</Button>}
+        />
+      )}
+      {!loading && !failed && !hasCover && (
         <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: token.fontSizeSM }}>
           No cover on MusicBrainz, so add a photo in the editor.
         </Typography.Text>

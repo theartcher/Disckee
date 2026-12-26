@@ -21,22 +21,23 @@ import {
   releaseYear,
   type Release,
 } from '../src/lib/release.ts';
+import { getPatiently, HttpError } from '../src/lib/retry.ts';
 
 const albumsDir = 'src/content/albums';
 const coversDir = 'src/assets/covers';
 const userAgent = 'Disckee/1.0 ( https://github.com/theartcher/Disckee )';
 
-// MusicBrainz allows one request per second.
-let lastRequest = 0;
+// Keeps trying for a while when MusicBrainz is busy. After an album that failed
+// anyway it's probably down, so the ones after it get less time: they're picked
+// up by the next deploy.
+let patience = 60_000;
 async function musicbrainz<T>(path: string): Promise<T> {
-  const wait = lastRequest + 1100 - Date.now();
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  lastRequest = Date.now();
-  const response = await fetch(`https://musicbrainz.org/ws/2${path}`, {
-    headers: { 'User-Agent': userAgent, Accept: 'application/json' },
-  });
-  if (!response.ok) throw new Error(`MusicBrainz answered ${response.status} for ${path}`);
-  return (await response.json()) as T;
+  try {
+    return await getPatiently<T>(`https://musicbrainz.org/ws/2${path}`, { headers: { 'User-Agent': userAgent }, patience });
+  } catch (error) {
+    if (!(error instanceof HttpError) || error.status >= 500) patience = 10_000;
+    throw error;
+  }
 }
 
 /**
