@@ -1,7 +1,9 @@
 ---
 title: boy
 artist: Luke Hemmings
-status: wishlist
+status: collection
+acquiredAt: 2026-12-26
+acquiredUnknown: false
 year: 2024
 owner: marlou
 favorite: false
