@@ -175,7 +175,9 @@ Fallbacks, in order: text search (artist + title), then the empty Sveltia
 form, where a phone photo can be uploaded as the cover.
 
 MusicBrainz etiquette: at most 1 request per second from each phone, which a
-person scanning CDs never gets near.
+person scanning CDs never gets near. MusicBrainz still refuses many requests
+when it's busy (503), so `/add` and the deploy scripts keep trying for a while
+with growing pauses (`src/lib/retry.ts`).
 
 ### Enrichment (GitHub Action)
 
